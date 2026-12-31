@@ -18,31 +18,47 @@ import {
   Split,
   Trophy,
   Users,
+  LogOut,
   WifiOff,
   X,
 } from "lucide-react";
 import {
   ApiError,
   clearSession,
+  clearToken,
   fetchHealth,
   fetchSchema,
   loadConfig,
   loadMessages,
   loadSessionId,
+  loadUser,
+  login as loginRequest,
   newSessionId,
   refreshSchema,
   runQuery,
+  saveApiKey,
   saveConfig,
   saveMessages,
   saveSessionId,
+  saveToken,
+  saveUser,
   type ClientConfig,
+  type CurrentUser,
 } from "./api";
-import type { ChatMessage, HealthResponse, QueryResponse, SchemaResponse } from "./types";
+import type {
+  ChatMessage,
+  DatasetSchema,
+  HealthResponse,
+  QueryResponse,
+  SchemaResponse,
+} from "./types";
 import ResponseCard from "./components/ResponseCard";
 import Sidebar from "./components/Sidebar";
 import Composer from "./components/Composer";
 import SettingsModal from "./components/SettingsModal";
 import CopyButton from "./components/CopyButton";
+import LoginPage from "./components/LoginPage";
+import AdminPage from "./components/AdminPage";
 
 const DATASET_STORAGE = "ttq.dataset";
 
@@ -94,6 +110,92 @@ const EXAMPLES: Example[] = [
 
 function docsUrl(config: ClientConfig): string {
   return `${config.apiBase.replace(/\/+$/, "")}/docs`;
+}
+
+/**
+ * Generic, schema-driven suggestions built from the tables/columns of the
+ * dataset actually connected — never hardcoded warehouse/ecommerce data.
+ */
+function buildSuggestions(dataset: DatasetSchema | null | undefined) {
+  const tables = (dataset?.tables ?? []).filter((t) => t.columns.length > 0);
+  if (tables.length === 0) return [];
+  const suggestions: { title: string; question: string }[] = [];
+
+  const withColumn = (pattern: RegExp) =>
+    tables.find((t) => t.columns.some((c) => !c.sensitive && pattern.test(c.name)));
+
+  const primary = tables[0];
+  suggestions.push({
+    title: `Explore ${primary.name}`,
+    question: `List the first 10 rows of ${primary.name}`,
+  });
+
+  const numericTable = withColumn(/(amount|total|revenue|sales|price|cost|value)/);
+  const categoryTable = withColumn(/(status|type|category|region|segment|department)/);
+  if (numericTable && categoryTable) {
+    const numericCol = numericTable.columns.find(
+      (c) => !c.sensitive && /(amount|total|revenue|sales|price|cost|value)/.test(c.name),
+    );
+    const categoryCol = categoryTable.columns.find(
+      (c) => !c.sensitive && /(status|type|category|region|segment|department)/.test(c.name),
+    );
+    if (numericCol && categoryCol) {
+      suggestions.push({
+        title: `Totals by ${categoryCol.name.replace(/_/g, " ")}`,
+        question: `Total ${numericCol.name.replace(/_/g, " ")} by ${categoryCol.name.replace(/_/g, " ")}`,
+      });
+    }
+  }
+
+  if (tables.length > 1) {
+    suggestions.push({
+      title: "Count per table",
+      question: `How many rows are in ${tables[1].name}?`,
+    });
+  }
+
+  const dateTable = withColumn(/(date|created|updated|timestamp)/);
+  if (dateTable && suggestions.length < 4) {
+    const dateCol = dateTable.columns.find(
+      (c) => !c.sensitive && /(date|created|updated|timestamp)/.test(c.name),
+    );
+    if (dateCol) {
+      suggestions.push({
+        title: "Recent activity",
+        question: `How many rows were added to ${dateTable.name} in the last 30 days?`,
+      });
+    }
+  }
+  return suggestions;
+}
+
+function UserMenu({
+  user,
+  onLogout,
+}: {
+  user: CurrentUser;
+  onLogout: () => void;
+}) {
+  const initial = user.username.trim().charAt(0).toUpperCase() || "?";
+  return (
+    <div className="user-menu" title={`Logged in as ${user.username} (${user.role})`}>
+      <span className="user-avatar" aria-hidden="true">
+        {initial}
+      </span>
+      <span className="user-menu-text">
+        <span className="user-name">{user.username}</span>
+        <span className={`role-badge ${user.role}`}>{user.role}</span>
+      </span>
+      <button
+        type="button"
+        className="button ghost small logout-button"
+        onClick={onLogout}
+        title={`Log out (${user.username})`}
+      >
+        <LogOut size={14} /> Log out
+      </button>
+    </div>
+  );
 }
 
 function HealthPill({ health, error }: { health: HealthResponse | null; error: string | null }) {
@@ -209,7 +311,15 @@ function ErrorMessage({
 export default function App() {
   const initialConfig = useMemo(() => loadConfig(), []);
   const [config, setConfig] = useState<ClientConfig>(initialConfig);
-  const [settingsOpen, setSettingsOpen] = useState(() => !initialConfig.apiKey);
+  // A login session exists only when BOTH a stored user and a token are
+  // present. A bare API key does NOT open the app — the login gate is
+  // mandatory (API keys remain for SDK/scripts only).
+  const [user, setUser] = useState<CurrentUser | null>(() =>
+    initialConfig.accessToken ? loadUser() : null,
+  );
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [schema, setSchema] = useState<SchemaResponse | null>(null);
@@ -245,9 +355,22 @@ export default function App() {
     [config],
   );
 
+  // Any 401 means the session is gone (expired/revoked): force an
+  // immediate logout back to the login gate, wherever it surfaces.
+  const handleUnauthorized = useCallback(() => {
+    clearToken();
+    saveUser(null);
+    setUser(null);
+    setAdminOpen(false);
+    setSchema(null);
+    setMessages([]);
+    saveMessages([]);
+    setConfig((prev) => ({ ...prev, accessToken: "", apiKey: "" }));
+  }, []);
+
   const loadSchema = useCallback(
     async (cfg: ClientConfig = config, spinner = true) => {
-      if (!cfg.apiKey) {
+      if (!cfg.accessToken) {
         setSchema(null);
         return;
       }
@@ -266,7 +389,7 @@ export default function App() {
       } catch (error) {
         setSchema(null);
         setSchemaError(error instanceof Error ? error.message : "Schema unavailable");
-        if (error instanceof ApiError && error.status === 401) setSettingsOpen(true);
+        if (error instanceof ApiError && error.status === 401) handleUnauthorized();
       } finally {
         if (spinner) setSchemaLoading(false);
       }
@@ -352,6 +475,10 @@ export default function App() {
       setMessages((current) => [...current, assistantMessage]);
       if (response.error?.code === "llm_unavailable") void refreshHealth(config);
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const message =
         error instanceof Error ? error.message : "The service could not be reached.";
       setMessages((current) => [
@@ -363,7 +490,6 @@ export default function App() {
           createdAt: Date.now(),
         },
       ]);
-      if (error instanceof ApiError && error.status === 401) setSettingsOpen(true);
     } finally {
       setLoading(false);
     }
@@ -405,15 +531,60 @@ export default function App() {
 
   function handleSaveConfig(next: ClientConfig) {
     saveConfig(next);
-    setConfig(next);
+    saveApiKey("");
+    setConfig((prev) => ({ ...next, accessToken: prev.accessToken }));
     setBannerDismissed(false);
   }
+
+  async function handleLogin(username: string, password: string) {
+    setLoginError(null);
+    const result = await loginRequest(config, username, password);
+    saveApiKey("");
+    saveToken(result.access_token);
+    const current: CurrentUser = { username: result.username, role: result.role };
+    saveUser(current);
+    setUser(current);
+    const next: ClientConfig = { ...config, accessToken: result.access_token, apiKey: "" };
+    setConfig(next);
+    setLoginError(null);
+    void loadSchema(next);
+    void refreshHealth(next);
+  }
+
+  function handleLogout() {
+    handleUnauthorized();
+  }
+
+  // Without a login session the application is not rendered at all —
+  // only the full-screen login gate exists.
+  if (!user || !config.accessToken) {
+    return <LoginPage onLogin={handleLogin} error={loginError} />;
+  }
+
+  const isAdmin = user?.role === "admin";
 
   const lastUserQuestion = [...messages].reverse().find((message) => message.role === "user");
   const showBanner =
     !bannerDismissed && (healthError || health?.status === "degraded" || schemaError);
   const activeDataset = schema?.datasets.find((dataset) => dataset.id === datasetId);
+  const suggestions = buildSuggestions(activeDataset);
   const empty = messages.length === 0;
+
+  if (adminOpen && isAdmin) {
+    return (
+      <div className="app-shell">
+        <AdminPage
+          open={adminOpen}
+          config={config}
+          schema={schema}
+          currentUser={user}
+          onLogout={handleLogout}
+          onClose={() => setAdminOpen(false)}
+          onSchemaChanged={() => void loadSchema(config, false)}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="app-shell">
@@ -456,6 +627,18 @@ export default function App() {
               <CopyButton text={sessionId} label="" className="scratch-copy" />
             </span>
             <HealthPill health={health} error={healthError} />
+            {isAdmin && (
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => setAdminOpen(true)}
+                title="Administration"
+                aria-label="Administration"
+              >
+                <ShieldCheck size={18} />
+              </button>
+            )}
+            <UserMenu user={user} onLogout={handleLogout} />
             <button
               type="button"
               className="icon-button"
@@ -539,31 +722,59 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="example-grid">
-                {EXAMPLES.map((example) => {
-                  const Icon = example.icon;
-                  return (
-                    <button
-                      type="button"
-                      className={`example-card tint-${example.tint}`}
-                      key={example.title}
-                      onClick={() => void ask(example.question)}
-                    >
-                      <span className="example-icon">
-                        <Icon size={17} />
-                      </span>
-                      <span className="example-text">
-                        <strong>{example.title}</strong>
-                        <span>{example.question}</span>
-                      </span>
-                      <ArrowRight size={15} className="example-arrow" />
-                    </button>
-                  );
-                })}
-              </div>
+              {suggestions.length > 0 ? (
+                <div className="example-grid">
+                  {suggestions.map((suggestion, index) => {
+                    const icons = [Globe2, Trophy, ShoppingCart, Split, Users, LineChart];
+                    const tints = ["emerald", "amber", "sky", "violet", "rose", "cyan"];
+                    const Icon = icons[index % icons.length];
+                    return (
+                      <button
+                        type="button"
+                        className={`example-card tint-${tints[index % tints.length]}`}
+                        key={suggestion.title + index}
+                        onClick={() => void ask(suggestion.question)}
+                      >
+                        <span className="example-icon">
+                          <Icon size={17} />
+                        </span>
+                        <span className="example-text">
+                          <strong>{suggestion.title}</strong>
+                          <span>{suggestion.question}</span>
+                        </span>
+                        <ArrowRight size={15} className="example-arrow" />
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="example-grid">
+                  {EXAMPLES.map((example) => {
+                    const Icon = example.icon;
+                    return (
+                      <button
+                        type="button"
+                        className={`example-card tint-${example.tint}`}
+                        key={example.title}
+                        onClick={() => void ask(example.question)}
+                      >
+                        <span className="example-icon">
+                          <Icon size={17} />
+                        </span>
+                        <span className="example-text">
+                          <strong>{example.title}</strong>
+                          <span>{example.question}</span>
+                        </span>
+                        <ArrowRight size={15} className="example-arrow" />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               <p className="hero-footnote">
-                The demo dataset contains customers, products, orders, order items, regions, and
-                staff. Sensitive fields are hidden before the model ever sees them.
+                Suggestions are generated from the tables of the dataset you are connected to.
+                Sensitive and administrator-hidden fields are removed before the model ever
+                sees them.
               </p>
             </section>
           ) : (
@@ -609,7 +820,7 @@ export default function App() {
           format={format}
           onFormatChange={setFormat}
           elapsed={elapsed}
-          disabled={!config.apiKey}
+          disabled={!config.accessToken}
         />
       </main>
 
@@ -620,7 +831,7 @@ export default function App() {
         onSave={handleSaveConfig}
         onTest={async (cfg) => {
           const result = await fetchHealth(cfg);
-          if (cfg.apiKey) {
+          if (cfg.accessToken) {
             try {
               await fetchSchema(cfg);
             } catch (error) {

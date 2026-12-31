@@ -133,6 +133,68 @@ export interface QueryOptions {
   maxRows?: number;
 }
 
+export type UserRole = "admin" | "user";
+
+export interface LoginResponse {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  username: string;
+  role: UserRole;
+}
+
+export interface UserRecord {
+  id: number;
+  username: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface UsersResponse {
+  users: UserRecord[];
+}
+
+export interface AdminConfig {
+  database_url_masked: string;
+  database_url_source: "ui" | "env";
+  admin_write_enabled: boolean;
+  app_database_url_masked: string | null;
+  app_database_source: "env" | "shared";
+}
+
+export interface DiscoveredSchema {
+  schema_name: string;
+  table_count: number;
+  dataset_id: string;
+  already_active: boolean;
+}
+
+export interface TestDatabaseResponse {
+  ok: boolean;
+  detail: string;
+  database_name: string | null;
+  schemas: DiscoveredSchema[];
+}
+
+export interface UpdateDatabaseUrlResponse {
+  database_url_masked: string;
+  reconnected: boolean;
+  datasets_refreshed: string[];
+  discovered_schemas: DiscoveredSchema[];
+}
+
+export interface HiddenColumnItem {
+  dataset: string;
+  table_name: string;
+  column_name: string;
+}
+
+export interface HiddenColumnsResponse {
+  items: HiddenColumnItem[];
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";

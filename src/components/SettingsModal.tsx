@@ -42,7 +42,7 @@ export default function SettingsModal({ open, config, onClose, onSave, onTest }:
     setTesting(true);
     setTestResult(null);
     try {
-      const health = await onTest({ apiBase: base, apiKey });
+      const health = await onTest({ apiBase: base, apiKey: apiKey.trim(), accessToken: config.accessToken });
       setTestResult({ ok: true, health });
     } catch (error) {
       setTestResult({
@@ -55,7 +55,7 @@ export default function SettingsModal({ open, config, onClose, onSave, onTest }:
   }
 
   function save() {
-    onSave({ apiBase: base.trim(), apiKey: apiKey.trim() });
+    onSave({ apiBase: base.trim(), apiKey: apiKey.trim(), accessToken: config.accessToken });
     onClose();
   }
 
@@ -104,7 +104,7 @@ export default function SettingsModal({ open, config, onClose, onSave, onTest }:
           </label>
 
           <label className="field">
-            <span>API key</span>
+            <span>Legacy API key (optional)</span>
             <div className="input-with-icon">
               <input
                 type={showKey ? "text" : "password"}
@@ -124,7 +124,8 @@ export default function SettingsModal({ open, config, onClose, onSave, onTest }:
               </button>
             </div>
             <small>
-              Stored only in your browser. Every <code>/v1</code> call is authenticated.
+              Normally you log in with a username/password instead. An API key acts as a
+              read-only user for scripts and the SDK.
             </small>
           </label>
 
@@ -132,20 +133,12 @@ export default function SettingsModal({ open, config, onClose, onSave, onTest }:
             <div className={`test-result ${testResult.ok ? "ok" : "fail"}`}>
               {testResult.ok ? <CheckCircle2 size={17} /> : <XCircle size={17} />}
               <div>
-                {testResult.ok ? (
-                  <>
-                    <strong>Connected</strong>
-                    <span>
-                      Service {testResult.health.status} · DB {testResult.health.database.status} · LLM{" "}
-                      {testResult.health.llm.status} ({testResult.health.model})
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <strong>Connection failed</strong>
-                    <span>{testResult.message}</span>
-                  </>
-                )}
+                <strong>{testResult.ok ? "Connected" : "Connection failed"}</strong>
+                <span>
+                  {testResult.ok
+                    ? `Service ${testResult.health.status} · DB ${testResult.health.database.status} · LLM ${testResult.health.llm.status} (${testResult.health.model})`
+                    : testResult.message}
+                </span>
               </div>
             </div>
           )}
